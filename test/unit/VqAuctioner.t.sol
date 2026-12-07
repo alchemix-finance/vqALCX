@@ -238,6 +238,41 @@ contract VqAuctionerTest is Test {
         assertGe(alcx.balanceOf(address(vault)), 30e18);
     }
 
+    // INV-A-4: a loss-scaled payout must never fall below the bidder's minPrice;
+    // the round settles empty and the full escrow goes back instead.
+    function test_WithdrawSettlementRefundsWhenWatermarkBreaksMinPrice() public {
+        vm.warp(block.timestamp + 100);
+        auctioner.ensureDepositRound();
+        vm.prank(alice);
+        auctioner.bidDeposit(1000e18, 1050e18);
+        vm.warp(block.timestamp + ROUND_DURATION + 1);
+        auctioner.settleDepositRound(1);
+        assertEq(vault.balanceOf(alice), 1000e18);
+
+        vm.startPrank(alice);
+        vault.approve(address(auctioner), type(uint256).max);
+        auctioner.ensureWithdrawRound();
+        auctioner.bidWithdraw(1000e18, 970e18);
+        vm.stopPrank();
+
+        // external loss: balance 500 vs 1000 shares -> payout would be 485 < 970 floor
+        deal(address(alcx), address(vault), 500e18);
+
+        vm.warp(block.timestamp + ROUND_DURATION + 1);
+        uint256 aliceAlcxBefore = alcx.balanceOf(alice);
+        auctioner.settleWithdrawRound(1);
+
+        assertEq(alcx.balanceOf(alice), aliceAlcxBefore, "no payout");
+        assertEq(vault.balanceOf(alice), 1000e18, "shares returned");
+        assertEq(vault.balanceOf(address(auctioner)), 0, "escrow returned");
+        assertEq(vault.watermark(), 5e17, "loss untouched");
+
+        VqAuctioner.Round memory round = auctioner.getWithdrawRound(1);
+        assertTrue(round.settled);
+        assertEq(round.totalFilled, 0);
+        assertEq(auctioner.currentWithdrawRound(), 2);
+    }
+
     // ------------------------------------------------------------------
     // Partial settlement when auction capacity is short
     // ------------------------------------------------------------------

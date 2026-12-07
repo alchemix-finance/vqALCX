@@ -17,6 +17,7 @@ interface IVqALCX {
     function withdrawAuctionCapacity() external view returns (uint256);
     function authorizedAuctioneer() external view returns (address);
     function acceptAuctioneer() external;
+    function watermark() external view returns (uint256);
     function paused() external view returns (bool);
 }
 
@@ -264,17 +265,20 @@ contract VqAuctioner is ReentrancyGuard {
         uint256 available = vault.withdrawAuctionCapacity();
         if (fill > available) fill = available;
 
-        if (fill > 0 && vault.authorizedAuctioneer() != address(this)) {
-            // Rotation gates burning in the vault; refund the full escrow, settle empty.
+        uint256 payout = (clearingPrice * fill) / bidAmount;
+        uint256 refundAmount = bidAmount - fill;
+
+        // INV-A-4: the vault scales payout by watermark(); if that undercuts the bidder's
+        // floor, refund the full escrow instead of forcing a below-floor fill. Also covers
+        // auctioneer rotation, which gates burning in the vault.
+        if (fill > 0 && (vault.authorizedAuctioneer() != address(this) || (payout * vault.watermark()) / 1e18 < payout))
+        {
             vqALCX.safeTransfer(winner, bidAmount);
             round.totalFilled = 0;
             emit WithdrawRoundSettled(roundId, winner, 0, clearingPrice);
             _startWithdrawRound();
             return;
         }
-
-        uint256 payout = (clearingPrice * fill) / bidAmount;
-        uint256 refundAmount = bidAmount - fill;
 
         if (fill > 0) {
             vault.burnViaAuction(winner, fill, payout);

@@ -22,7 +22,7 @@ The system has three layers:
 
 - **Governance security:** Alchemix governance decisions are executed on-chain via Aragon DAO. Without a commitment mechanism, ALCX holders can be flash-loaned into voting weight, governance-attacked, and exited in the same block. A rate-limited deposit/withdrawal queue with lazy drip fulfillment makes buying or dumping voting power time-bound and expensive.
 - **Decentralized treasury management:** The DAO needs to deploy ALCX productively (yield, operations, protocol changes) while guaranteeing depositors a 1:1 principal watermark. Any surplus above the watermark accrues to the DAO.
-- **User incentive alignment:** Depositors have no natural reason to lock ALCX in a rate-limited vault. The broader Alchemix protocol may allocate reward incentives (any ERC-20) to the staking contract, which distributes them proportionally to staked vqALCX. The vault itself does not define, source, or control rewards — reward distribution is the staking contract's responsibility.
+- **User incentive alignment:** Depositors have no natural reason to lock ALCX in a rate-limited vault. The broader Alchemix protocol may allocate reward incentives (any ERC-20) to the staking contract, which distributes them over staked vqALCX weighted by a per-account participation multiplier (1× unless a DAO-enlisted oracle sets otherwise). The vault itself does not define, source, or control rewards — reward distribution is the staking contract's responsibility.
 
 ## 1.3 Quality Goals
 
@@ -39,7 +39,7 @@ The system has three layers:
 |------------|-------------|
 | **Alchemix DAO / governance** | Secure, sybil-resistant voting weight distribution; auction revenue stream; full parameter control via DAO proposals |
 | **ALCX depositors / vqALCX holders** | 1:1 principal protection (watermark guarantee); fair queue ordering (FIFO, no front-running); an underwater vault affects everyone equally via the pro-rata watermark |
-| **vqALCX stakers** | Governance participation (vote via staking contract); reward distribution proportional to staked balance; DAO-framework-specific voting experience |
+| **vqALCX stakers** | Governance participation (vote via staking contract); reward distribution proportional to staked balance × participation multiplier; DAO-framework-specific voting experience |
 | **Auction participants** | Users who want immediate execution without waiting for the queue | Conventional rolling auctions determine market price; transparent pricing |
 | **Operators / protocol engineers** | Pluggable auctioneer contract; DAO-specific staking contract (adapter); hardcoded safety bounds on bucket parameters; two-step ownership transfer for safe operator rotation |
 
@@ -205,7 +205,7 @@ mapping(uint256 => Request) requests;  // requestId → (owner, amount)
 - Lazy drip: process from `head`, mark fulfilled, increment `head` — O(1) per fulfilled request
 - Queue depth: `tail - head` — O(1)
 
-ERC4626 preview functions (`previewDeposit`, `previewRedeem`, `previewWithdraw`, `previewMint`) are exact 1:1 conversions — they convert between assets and shares at the pegged rate. They are conversion quotes, not executability signals: whether a claim will succeed depends on queue state and is signalled by the `max*` functions, which quote the largest amount a single claim can execute for the claimant.
+ERC4626 preview functions are conversion quotes at the live rate, not executability signals: whether a claim will succeed depends on queue state and is signalled by the `max*` functions, which quote the largest amount a single claim can execute for the claimant. While solvent every rate is 1:1. Underwater, `previewRedeem`/`convertToAssets` return the pro-rata watermark value, `previewWithdraw` returns the shares needed to deliver the requested assets (`ceil(assets / watermark)`), and `maxWithdraw`/`maxRedeem` quote assets and shares respectively. Entry stays at par: `previewDeposit`/`previewMint`/`convertToShares` remain 1:1 because deposits buy shares 1:1.
 
 ## 4.2 Auction mechanism — "instant fill" capacity auctions
 
@@ -264,9 +264,10 @@ The staking contract bridges the DAO-agnostic vault to the vendor-specific DAO f
 
 **Responsibilities:**
 - **Staking:** users deposit vqALCX into the staking contract to participate in governance. The staking contract tracks each user's staked balance in an internal mapping. No receipt token is issued — balances are tracked internally.
-- **Voting power:** the staking contract implements OpenZeppelin `VotesExtended` (TC-5). The DAO reads voting weight via `getPastVotes`, `getPastBalanceOf`, `getPastDelegate`. `_getVotingUnits(account)` returns the internal staked balance. Delegation operates on staked balances.
-- **Reward distribution:** external reward sources transfer assets to the staking contract, which distributes them proportionally to *seasoned* stakers — balances staked past `REWARD_WARMUP` (1 day). A warming batch joins the earning pool at the first UTC-day boundary at/after stake + warm-up via day buckets swept lazily by `accrueRewards` (at most `MAX_SWEEP_DAYS` days per call, progress persisted — bounded gas, unbounded catch-up, no user transaction needed to start earning); matured batches settle with exact back-pay from their maturity boundary at the account's next stake/unstake/claim. The pending donation delta is always distributed over the *pre-sweep* seasoned base, so a just-in-time stake never captures a donation that arrived before its maturity even when accrual is deferred; donations arriving into a zero-seasoned-base window carry whole to the next distribution over a non-zero seasoned base. Voting power is live immediately. The vault itself does not handle rewards.
+- **Voting power:** the staking contract implements OpenZeppelin `VotesExtended` (TC-5). The DAO reads voting weight via `getPastVotes`, `getPastBalanceOf`, `getPastDelegate`. `_getVotingUnits(account)` returns the account's total staked balance (seasoned + warming). Delegation operates on staked balances.
+- **Reward distribution:** external reward sources transfer assets to the staking contract, which distributes them proportionally to *seasoned* stakers — balances staked past `REWARD_WARMUP` (1 day). The reward token must be non-rebasing and sender-fee-free: accrual is a balance delta, so a balance that shrinks without a matching claim (negative rebase, sender-side fee) resyncs the ledger and shrinks future accruals. A warming batch joins the earning pool when the lazy sweep of `accrueRewards` (at most `MAX_SWEEP_DAYS` days per call, progress persisted — bounded gas, unbounded catch-up) passes its maturity day-bucket — the first UTC-day boundary at/after stake + warm-up; a matured batch then back-pays from the day-start checkpoint *written at that sweep*, not from its true maturity moment. Because the sweep is lazy, a donation landing between a batch's maturity bucket and the first sweep distributes over the pre-sweep base only — the matured batch misses it, and pre-positioned dust can be that base, so the discipline below is a deterrent, not a guarantee. Donors can close that window by calling `notifyDonation()` (sweeps first, then accrues, so the donation reaches every batch that matured before it landed); a keeper or any user calling `accrueRewards` once per UTC day boundary bounds the plain-transfer window to under a day. The pending donation delta is always distributed over the *pre-sweep* seasoned base, so a just-in-time stake never captures a donation that arrived before its maturity even when accrual is deferred; donations arriving into a zero-seasoned-base window carry whole to the next distribution over a non-zero seasoned base — **including to the first account to season, so launch seeds must land only after honest seasoned weight exists** (`notifyDonation()` does not help at zero weight). Voting power is live immediately. The vault itself does not handle rewards.
 - **Unstaking:** users call `unstake(amount)` to withdraw their vqALCX from the staking contract. Instant — no lockup or queue.
+- **Participation multipliers:** reward weight is `seasoned balance × multiplier bps`. Multipliers are set only by DAO-enlisted oracles (`isOracle` map, `addOracle`/`removeOracle` by `governance`), bounded to 5_000–20_000 bps, and default to 10_000 for every unset account. Oracles are off-chain scripts/multisigs that read Aragon vote participation and push bps — the contract holds no voting logic, and a multiplier never touches voting power. Mechanics, conservation and gas scaling are in §8.2.
 
 **Why a separate contract?**
 - The vault must remain DAO-framework-agnostic (TC-2). All DAO-specific logic — Aragon proposal formatting, vote casting, delegate override — lives in the staking contract.
@@ -277,10 +278,24 @@ The staking contract bridges the DAO-agnostic vault to the vendor-specific DAO f
 
 ```solidity
 // Staking — internal balance tracking, no receipt token
-stake(amount: uint256)       // pull vqALCX, credit stakedBalance[user]
-unstake(amount: uint256)     // reduce stakedBalance[user], return vqALCX
-claimRewards()
-stakedBalanceOf(account: address) -> uint256   // view
+constructor(vqALCX, rewardToken, governance)  // governance = DAO executor (immutable)
+stake(amount: uint256)       // pull vqALCX; credits a warming batch until REWARD_WARMUP passes
+unstake(amount: uint256)     // debits seasoned stake first, returns vqALCX instantly
+claimRewards()               // settles then pays; zero-reward call is a no-op
+accrueRewards()              // permissionless: sweep matured batches, then accrue the donation delta
+notifyDonation()             // donor helper: sweep first, then accrue (reaches freshly matured batches)
+stakedBalanceOf(account: address) -> uint256   // seasoned + warming
+totalStaked() -> uint256
+earned(account: address) -> uint256
+
+// Participation multipliers — reward weight only, never voting power
+governance() -> address
+isOracle(account: address) -> bool
+addOracle(oracle: address)                     // onlyGovernance
+removeOracle(oracle: address)                  // onlyGovernance
+setMultipliers(accounts: address[], bps: uint16[])  // enlisted oracle only; bps in [5_000, 20_000]
+multiplierOf(account: address) -> uint256      // effective bps (10_000 when unset)
+totalWeight() -> uint256                       // reward denominator
 
 // VotesExtended (inherited from OZ) — read by DAO, operates on staked balances
 getVotes(account: address) -> uint256
@@ -458,7 +473,7 @@ sequenceDiagram
     Vault->>Vault: dequeue: head advances past request
     Vault->>Vault: burn(1000e18 vqALCX from user)
     Vault->>ALCX: transfer(user, 1000e18)
-    Vault-->>User: return assets = 1000e18
+    Vault-->>User: return shares burned = 1000e18 (assets paid = 1000e18)
 ```
 
 ## 6.2 Staking — governance participation and rewards
@@ -469,6 +484,7 @@ sequenceDiagram
     participant Vault as vqALCX (Vault)
     participant Staking as vqStaking (DAO adapter)
     participant Rewards as Reward Source
+    participant Oracle as Participation Oracle
 
     Note over User: User holds 1000 vqALCX from the vault
 
@@ -485,8 +501,11 @@ sequenceDiagram
 
     Note over Staking: DAO reads getPastVotes(user, snapshot)\nto determine voting weight
 
+    Oracle->>Staking: setMultipliers(accounts, bps)
+    Note over Staking: reward weight = seasoned balance x bps\n(voting power unchanged)
+
     Rewards->>Staking: transfer(reward tokens)
-    Note over Staking: distribute proportionally to staked balances
+    Note over Staking: distribute over seasoned balance x multiplier\n(warming stake excluded for REWARD_WARMUP)
 
     User->>Staking: claimRewards()
     Staking-->>User: transfer accrued rewards
@@ -609,7 +628,7 @@ sequenceDiagram
 
 ## 8.1 ERC4626 compliance (vault — DAO-agnostic)
 
-The vqALCX vault implements the full ERC4626 interface. Preview functions are exact 1:1 conversions at the pegged rate (never optimistic about share pricing). Executability of a claim is a queue property and is signalled by the `max*` functions, which quote the claimant's largest single-request claimable so that `deposit(maxDeposit())` always succeeds. This ensures composability with DeFi infrastructure (wallets, DEXes, lending protocols) that rely on standard vault interfaces. The vault contains zero DAO-framework-specific logic.
+The vqALCX vault implements the ERC4626 interface with an async queue extension. `withdraw` is asset-denominated: it pays exactly the requested assets, burns `ceil(assets / watermark())` shares, and returns the shares burned (reverting if no single request covers them). `redeem` is share-denominated: it burns exactly the requested shares and returns the pro-rata assets. `previewWithdraw` quotes the shares needed and rounds up; `previewRedeem`/`convertToAssets` return the pro-rata watermark value; while solvent all rates are 1:1. Executability of a claim is a queue property signalled by the `max*` functions, which quote the claimant's largest single-request claimable so that `deposit(maxDeposit())` and `withdraw(maxWithdraw())` succeed (`maxWithdraw` quotes assets, `maxRedeem` shares). Entry stays at par (`previewDeposit`/`previewMint`/`convertToShares` are 1:1), so entry and exit rates differ only in the underwater loss state. The vault contains zero DAO-framework-specific logic.
 
 **Non-rebalancing (TC-4):** vqALCX is NOT a rebasing or yield-accruing token. `balanceOf(user)` only changes through explicit `mint`, `burn`, and `transfer`. The ERC-4626 share price is pegged 1:1 at the watermark — it does not float upward over time. This is critical because the staking contract uses vqALCX balances as the basis for voting power (TC-5). If balances silently changed (rebasing, auto-compounding), historical lookups would diverge from historical voting power, breaking Aragon snapshot logic.
 
@@ -617,7 +636,7 @@ The vqALCX vault implements the full ERC4626 interface. Preview functions are ex
 
 **VotesExtended (TC-5):** the staking contract inherits OpenZeppelin `VotesExtended`, which extends `Votes` (ERC-5805) with checkpointing for both staked balances and delegates. This provides `getPastBalanceOf(account, timepoint)` and `getPastDelegate(account, timepoint)` — historical lookups that Aragon DAO requires for vote snapshot verification and delegate override (`GovernorCountingOverridable`). `_getVotingUnits(account)` returns the internal staked balance. Every stake and unstake must call `_transferVotingUnits` AFTER the balance update.
 
-**Reward distribution:** external reward sources transfer assets to the staking contract (not the vault). The staking contract distributes them proportionally to stakers. The vault itself does not handle rewards — this is entirely the staking contract's responsibility.
+**Reward distribution:** external reward sources transfer assets to the staking contract (not the vault). The staking contract distributes them over a **weighted** base: each account's reward weight is its seasoned balance × a per-account multiplier (bps, `10_000` = 1×), set only by **enlisted participation oracles** — a `isOracle` permission map managed by `governance` (the DAO executor, an immutable constructor arg; no oracle is enlisted at deployment, the DAO enlists via `addOracle` and revokes a compromised one via `removeOracle` — multipliers a removed oracle set persist until another oracle changes them). Oracles are off-chain scripts/multisigs that read Aragon OSx voter participation and push bps; the contract stores no voting logic. Multipliers are bounded `[MIN_MULTIPLIER_BPS, MAX_MULTIPLIER_BPS]` (5_000–20_000), settle the account before changing, and never touch voting units (TC-5). Warming balances earn at `10_000` until they season at the account's next settle, matching the 1× the denominator (`totalWeight`) held since the day sweep — donations are always fully allocated over exactly the weights they were accrued against, so claims never exceed the pot. **Scaling:** the oracle tracks a bounded set (delegates, top-N stakers, active voters — typically hundreds), never the whole staker set; unset accounts earn 1× for free. Pushes are batched off-chain, and entries whose target bps matches the stored value are skipped (~2.5k gas), so a wholesale refresh is O(N) cheap reads + O(changed) writes. The vault itself does not handle rewards — this is entirely the staking contract's responsibility.
 
 ## 8.3 Watermark accounting
 
@@ -676,7 +695,7 @@ Each queue entry is an internal accounting record, not a token:
 
 - **Decision:** implement the vault as a fully compliant ERC4626.
 - **Rationale:** standard interface ensures composability with the broader DeFi ecosystem. Preview functions provide honest queue-state reflection.
-- **Trade-off:** the async queue model doesn't perfectly fit ERC4626's synchronous expectation (deposit != instant mint), requiring the `requestDeposit` -> `deposit` two-step flow.
+- **Trade-off:** the async queue model doesn't perfectly fit ERC4626's synchronous expectation (deposit != instant mint), requiring the `requestDeposit` -> `deposit` two-step flow. Underwater, entry stays at par while exits are pro-rata, so the vault has separate entry and exit rates; within each direction the standard semantics are preserved (`withdraw` asset-exact, `redeem` share-exact).
 
 ## 9.3 Timestamp-based clock mode (not block-based)
 
@@ -736,6 +755,12 @@ Each queue entry is an internal accounting record, not a token:
 - **Rationale:** the only reason to tokenize queue positions would be to make them tradeable ("sell your spot in line"). But with orthogonal queue and auction paths, there is no secondary market need for queue positions. The queue is for patient users who want 1:1 execution. The auction is for impatient users who want immediate execution at market price. Removing the claim token simplifies the system — one fewer contract, one fewer invariant set, one fewer token to secure.
 - **Trade-off:** queue positions are not transferable. A user who entered the queue cannot sell her position to someone else. She can cancel with a penalty or wait for fulfillment. Cancellation ensures no one is permanently trapped in the queue.
 
+## 9.12 Participation-weighted rewards via an enlisted oracle
+
+- **Decision:** rewards are distributed over `seasoned balance × multiplier bps` rather than a flat pro-rata of seasoned stake. Multipliers live in the staking contract and are pushed by DAO-enlisted oracles (the `isOracle` map, managed by `governance` via `addOracle`/`removeOracle`); zero oracles are enlisted at deployment, so every account is at 1× until the DAO turns the knob.
+- **Rationale:** paying more to accounts that actually vote is the only lever that makes governance participation economically rational without minting a token or moving rewards out of the staking contract. Reshaping the existing pot in place keeps one claim path (`claimRewards()`) and leaves the vault and auctioneer untouched. The oracle-push split is deliberate: Aragon OSx plugin storage is not enumerable, so any in-contract participation check would still need the proposal set supplied from outside; pushing bps is the smallest surface, and the votes→bps policy can change without a redeploy.
+- **Trade-off:** the DAO must operate an oracle (script or multisig) and trusts it within hard bounds. A compromised oracle can tilt *future* rewards between 0.5× and 2× per account — no principal, no voting power, no retroactive effect — and `removeOracle` stops it immediately (multipliers it already set persist until another oracle changes them). The bounds are compile-time constants, so widening the range means a redeploy. Cost is O(changed accounts), not O(stakers): the oracle tracks a bounded set and entries already at the target value are skipped.
+
 # 10. System invariants
 
 These invariants define properties that must hold true across all states of the system. They are expressed in natural language and map directly to Foundry invariant test assertions.
@@ -760,11 +785,12 @@ These invariants define properties that must hold true across all states of the 
 | INV-Q-3 | Lazy drip processes at most `rate * (now - lastDripTime)` worth of requests per catchup | The drip rate per second is the upper bound on processing speed. |
 | INV-Q-4 | Queue ordering is FIFO — no position is fulfilled before an earlier position in the same queue | Guarantees fairness. |
 | INV-Q-5 | A user's fulfilled amount never exceeds their requested amount | Users get exactly what they asked for, never more. |
-| INV-Q-6 | `previewDeposit` and `previewRedeem` are exact 1:1 conversions, and `deposit(maxDeposit(caller))` succeeds whenever `maxDeposit > 0` | Previews never misprice the 1:1 peg (no slippage); executability is signalled by `max*`, which quotes the largest single-request claimable for the claimant. |
+| INV-Q-6 | `previewDeposit`/`previewMint` are exact 1:1 conversions, `previewRedeem` returns the pro-rata watermark value, and `deposit(maxDeposit(caller))` succeeds whenever `maxDeposit > 0` | Entry is at par; redemption previews share the loss. Executability is signalled by `max*`, which quotes the largest single-request claimable for the claimant. |
 | INV-Q-7 | head <= tail always — head never exceeds tail | No underflow in queue indices. |
 | INV-Q-8 | Total queued deposit amount equals sum of all pending deposit requests | Internal accounting is consistent. |
 | INV-Q-9 | Queue cancellation removes the entry and charges the configured penalty — no free exits | Prevents queue spam. Penalties accrue above the watermark as protocol profit. |
 | INV-Q-10 | A cancelled entry does not affect the FIFO ordering of other entries | Cancellation voids the slot; other entries' relative positions are unchanged. |
+| INV-Q-11 | `withdraw(assets)` transfers exactly `assets` or reverts, burns `ceil(assets / watermark())` shares, and returns the shares burned; `maxWithdraw` quotes assets while `maxRedeem` and `previewWithdraw` quote shares | ERC-4626 asset-exact withdrawal is preserved in the loss state — the requested ALCX is never silently scaled down. |
 
 ## 10.3 Auction invariants
 
@@ -795,10 +821,10 @@ These invariants define properties that must hold true across all states of the 
 | INV-T-3 | The vault's ALCX balance increases by at least `assets` on every `mintViaAuction` call | Auction deposit does not leak ALCX. Premiums go above watermark. |
 | INV-T-4 | The vault's ALCX balance decreases by at most `assets * (1 - discount)` on every `burnViaAuction` call | Auction withdrawal discount stays in vault above watermark. |
 | INV-T-5 | `balanceOf(user)` only changes through `mint`, `burn`, or `transfer` — no rebasing, no auto-compounding, no silent updates (TC-4) | Required for `getPastBalanceOf` / delegate overriding / Aragon voting snapshots. Balance and voting power must map 1:1 at every checkpoint. |
-| INV-T-6 | ERC-4626 share price is pegged 1:1 at the watermark while solvent — `convertToAssets(1e18) == 1e18` whenever `balance >= totalSupply + depositLiability`; underwater, conversions return the pro-rata watermark value, never above 1:1 | The watermark is a hard ceiling. vqALCX never appreciates above 1:1. Protocol profit accrues as vault ALCX surplus, not as share price inflation. |
+| INV-T-6 | ERC-4626 share price is pegged 1:1 at the watermark while solvent — `convertToAssets(1e18) == 1e18` whenever `balance >= totalSupply + depositLiability`; underwater, `convertToAssets`/`previewRedeem` return the pro-rata watermark value, never above 1:1 (entry conversions stay 1:1) | The watermark is a hard ceiling. vqALCX never appreciates above 1:1. Protocol profit accrues as vault ALCX surplus, not as share price inflation. |
 | INV-T-7 | In the staking contract, `_transferVotingUnits(from, to, amount)` is called AFTER every stake and unstake — never before (TC-5) | Checkpoints must reflect post-operation state. The staking contract (not the vault) implements VotesExtended on internal staked balances. |
-| INV-T-8 | In the staking contract, `_getVotingUnits(account)` equals `stakedBalance[account]` always (TC-5) | Voting power maps 1:1 to internal staked balance. This is the core invariant that makes `getPastBalanceOf` and `getPastVotes` consistent. |
-| INV-T-9 | Sum of all `stakedBalance[account]` equals total vqALCX held by the staking contract | Internal accounting is consistent with actual token holdings. |
+| INV-T-8 | In the staking contract, `_getVotingUnits(account)` equals the account's total staked balance (seasoned + warming) always (TC-5) | Voting power maps 1:1 to internally tracked stake — never to the reward multiplier. This is the core invariant that makes `getPastBalanceOf` and `getPastVotes` consistent. |
+| INV-T-9 | The sum of all `stakedBalanceOf(account)` (seasoned + warming) equals the vqALCX balance held by the staking contract | Internal accounting is consistent with actual token holdings; `totalStaked()` returns the same sum. |
 
 ## 10.6 Lazy evaluation invariants
 
@@ -810,6 +836,16 @@ These invariants define properties that must hold true across all states of the 
 | INV-L-4 | A position's maximum wait time in the queue is bounded by `queueDepth / rate` | No position's wait is unbounded. |
 | INV-L-5 | All time comparisons use `block.timestamp`, never `block.number` (TC-3) | Aragon requirement — governance clock consistency. No block-number-based timing anywhere. |
 
+## 10.7 Reward-weight invariants (staking contract)
+
+| ID | Invariant | Notes |
+|----|-----------|-------|
+| INV-R-1 | `totalWeight()` equals the sum of every account's reward weight — `seasoned balance × multiplier / 10_000`, plus matured-but-unsettled warming at 1× — up to per-account integer division dust | Denominator of the `rewardPerShare` accrual. Every weight change is an add-then-subtract pair, so it never underflows and never drifts beyond rounding. |
+| INV-R-2 | Cumulative reward payouts never exceed the reward tokens the contract has received; a shrinking reward balance resyncs `_lastRewardBalance`, and an entitlement larger than the held balance reverts instead of overpaying | Donations are split over exactly the weights they were accrued against; unclaimed dust stays in the contract and rolls into the next accrual. |
+| INV-R-3 | `_multiplierBps` never affects `_getVotingUnits`, `getPastVotes`, or `_transferVotingUnits` | Reward weighting and voting power are independent (TC-5): a boosted and an unboosted account with the same stake have the same vote. |
+| INV-R-4 | Only an address in the `isOracle` map can change a multiplier; only `governance` can change the map | Multipliers are permissioned; revocation is always available, which is what makes one-step enlistment safe. |
+| INV-R-5 | Every multiplier is within `[MIN_MULTIPLIER_BPS, MAX_MULTIPLIER_BPS]` = [5_000, 20_000] | Caps oracle damage at a 4:1 reward tilt. |
+
 # 11. Risks and technical debt
 
 ## 11.1 Risks
@@ -819,6 +855,7 @@ These invariants define properties that must hold true across all states of the 
 | R-1 | **Vault insolvency from external losses** — if ALCX held by the vault is lost due to an exploit or catastrophic event, the vault's ALCX backing falls below the watermark. | High | Losses are shared equally by construction (QG-2): every ALCX payout — withdrawals, redemptions, deposit-request refunds, withdrawal-auction payouts — is scaled by `watermark() = min(1, balance / (totalSupply + depositLiability))`. Exits are ratio-preserving, so a run gains nothing; the withdraw rate limit plus emergency pause (Gnosis Safe) give governance time to respond. Harvests are blocked while underwater (revenue is junior to principal). Since deposited ALCX sits in the vault (not deployed externally), the primary risk is a smart contract vulnerability in the vault itself. |
 | R-2 | **Queue stagnation** — if nobody transacts with the vault for an extended period, lazy drip does not persist, and positions are never fulfilled. | Low | Any state-changing vault interaction triggers lazy drip, and `drip()` is permissionless. In practice, MEV bots monitor the vault and will trigger interactions to capture arbitrage opportunities. |
 | R-3 | **ERC-4626 inflation attack** — an attacker front-runs the first deposit to manipulate share price, causing subsequent depositors to receive fewer shares than expected. | Low | Standard ERC-4626 mitigation: virtual shares/offsets, or a minimum deposit amount. The queue model itself provides additional protection — the first deposit does not mint shares immediately (it enters the queue), so there is no share price to manipulate at deposit time. |
+| R-4 | **Participation oracle skews rewards** — a compromised or misconfigured oracle pushes multipliers that favor some accounts. | Low | Damage is bounded at compile time to `[5_000, 20_000]` bps (0.5×–2×) and applies only to *future* reward weight — no principal, no voting power, no retroactive rewrite. The DAO removes a bad oracle via `removeOracle`; the intent is to run it as a multisig. Worst case is a temporary distribution skew within a 4:1 band. |
 
 ## 11.2 Technical debt
 

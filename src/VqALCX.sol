@@ -333,19 +333,23 @@ contract VqALCX is ERC20, IERC4626, ReentrancyGuard {
     }
 
     function maxWithdraw(address owner) public view returns (uint256) {
-        return _largestClaimable(withdrawRequests, withdrawRequestIds[owner]);
+        return _scaled(_largestClaimable(withdrawRequests, withdrawRequestIds[owner]));
     }
 
     function previewWithdraw(uint256 assets) public view returns (uint256) {
-        return _scaled(assets);
+        uint256 w = watermark();
+        if (w == 0) return assets == 0 ? 0 : type(uint256).max; // no backing: unattainable
+        return (assets * 1e18 + w - 1) / w; // round up: burn no fewer shares than needed
     }
 
     function withdraw(uint256 assets, address receiver, address owner) public nonReentrant returns (uint256) {
         if (assets == 0) revert ZeroAmount();
         _drip();
-        (bool found, uint256 requestId) = _findClaimableRequest(withdrawRequests, withdrawRequestIds[owner], assets);
+        uint256 shares = previewWithdraw(assets);
+        (bool found, uint256 requestId) = _findClaimableRequest(withdrawRequests, withdrawRequestIds[owner], shares);
         if (!found) revert RequestNotFulfillable();
-        return _claimWithdraw(requestId, assets, receiver, owner);
+        _claimWithdraw(requestId, shares, assets, receiver, owner);
+        return shares;
     }
 
     // direct claim: skips the per-account history scan for frequent users
@@ -356,11 +360,13 @@ contract VqALCX is ERC20, IERC4626, ReentrancyGuard {
     {
         if (assets == 0) revert ZeroAmount();
         _drip();
-        return _claimWithdraw(requestId, assets, receiver, owner);
+        uint256 shares = previewWithdraw(assets);
+        _claimWithdraw(requestId, shares, assets, receiver, owner);
+        return shares;
     }
 
     function maxRedeem(address owner) public view returns (uint256) {
-        return maxWithdraw(owner);
+        return _largestClaimable(withdrawRequests, withdrawRequestIds[owner]);
     }
 
     function previewRedeem(uint256 shares) public view returns (uint256) {
@@ -372,7 +378,7 @@ contract VqALCX is ERC20, IERC4626, ReentrancyGuard {
         _drip();
         (bool found, uint256 requestId) = _findClaimableRequest(withdrawRequests, withdrawRequestIds[owner], shares);
         if (!found) revert RequestNotFulfillable();
-        return _claimWithdraw(requestId, shares, receiver, owner);
+        return _claimWithdraw(requestId, shares, _scaled(shares), receiver, owner);
     }
 
     function _claimDeposit(uint256 requestId, uint256 amount, address receiver) internal returns (uint256) {
@@ -388,25 +394,24 @@ contract VqALCX is ERC20, IERC4626, ReentrancyGuard {
         return amount;
     }
 
-    function _claimWithdraw(uint256 requestId, uint256 amount, address receiver, address owner)
+    function _claimWithdraw(uint256 requestId, uint256 shares, uint256 assets, address receiver, address owner)
         internal
         returns (uint256)
     {
         Request storage req = withdrawRequests[requestId];
         if (req.owner != owner) revert NotRequestOwner();
-        if (req.filled - req.claimed < amount) revert RequestNotFulfillable();
+        if (req.filled - req.claimed < shares) revert RequestNotFulfillable();
 
-        req.claimed += amount;
+        req.claimed += shares;
 
         if (msg.sender != owner) {
-            _spendAllowance(owner, msg.sender, amount);
+            _spendAllowance(owner, msg.sender, shares);
         }
 
-        uint256 payout = _scaled(amount);
-        _burn(address(this), amount);
-        _asset.safeTransfer(receiver, payout);
-        emit Withdraw(msg.sender, receiver, owner, payout, amount);
-        return payout;
+        _burn(address(this), shares);
+        _asset.safeTransfer(receiver, assets);
+        emit Withdraw(msg.sender, receiver, owner, assets, shares);
+        return assets;
     }
 
     function _findClaimableRequest(
@@ -455,9 +460,10 @@ contract VqALCX is ERC20, IERC4626, ReentrancyGuard {
         require(b.availableAuctionCapacity >= burnAmount, "auction capacity exceeded");
         b.availableAuctionCapacity -= burnAmount;
 
+        // INV-WM-6: price the payout with the exiting claim still counted, like _claimWithdraw
+        uint256 payout = _scaled(payoutAmount);
         _burn(authorizedAuctioneer, burnAmount);
         protocolRevenue += burnAmount - payoutAmount; // discount stays in the vault
-        uint256 payout = _scaled(payoutAmount);
         _asset.safeTransfer(winner, payout);
         emit AuctionBurnExecuted(winner, burnAmount);
         emit Withdraw(msg.sender, winner, authorizedAuctioneer, payout, burnAmount);

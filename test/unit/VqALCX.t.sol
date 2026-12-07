@@ -861,4 +861,102 @@ contract VqALCXTest is Test {
         vault.deposit(1000e18, bob);
         assertEq(vault.balanceOf(bob), 1000e18);
     }
+
+    // ------------------------------------------------------------------
+    // Watermark regression (INV-WM-6): auction exits price at the
+    // pre-burn watermark, exactly like queue exits
+    // ------------------------------------------------------------------
+
+    /// @dev burnViaAuction used to burn before scaling, paying the underwater
+    ///      winner at the inflated post-burn watermark (first-mover extraction).
+    function test_UnderwaterAuctionExitMatchesQueueExit() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.prank(bob);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 21);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+        vm.prank(bob);
+        vault.deposit(1000e18, bob);
+
+        // catastrophic external loss: claims 2000, balance 1000 -> watermark 1/2
+        deal(address(alcx), address(vault), 1000e18);
+        assertEq(vault.watermark(), 5e17);
+
+        // auction exit: alice locks her shares with the auctioneer, auction burns them
+        vm.prank(alice);
+        vault.transfer(auctioneer, 1000e18);
+        vm.warp(block.timestamp + 10); // bank withdraw auction capacity
+        uint256 aliceBefore = alcx.balanceOf(alice);
+        vm.prank(auctioneer);
+        vault.burnViaAuction(alice, 1000e18, 1000e18);
+        assertEq(alcx.balanceOf(alice) - aliceBefore, 500e18, "auction exit pays pro-rata");
+        assertEq(vault.watermark(), 5e17, "INV-WM-6: ratio preserved");
+
+        // the identical queue exit pays the same amount (500 assets burns 1000 shares)
+        vm.prank(bob);
+        vault.requestWithdraw(1000e18);
+        vm.warp(block.timestamp + 11);
+        uint256 bobBefore = alcx.balanceOf(bob);
+        vm.prank(bob);
+        uint256 burned = vault.withdraw(500e18, bob, bob);
+        assertEq(burned, 1000e18, "shares burned for the asset-denominated exit");
+        assertEq(alcx.balanceOf(bob) - bobBefore, 500e18, "queue exit pays identical pro-rata");
+    }
+
+    /// @dev With the escrow dominating claims, the payout used to exceed the
+    ///      balance and revert forever, bricking the round; the pre-burn scaling
+    ///      pays 450 <= 500 and settles.
+    function test_UnderwaterAuctionBurnWhenEscrowDominatesClaims() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+
+        deal(address(alcx), address(vault), 500e18); // claims 1000, balance 500
+        vm.prank(alice);
+        vault.transfer(auctioneer, 1000e18); // the whole supply is escrowed
+        vm.warp(block.timestamp + 10);
+
+        uint256 aliceBefore = alcx.balanceOf(alice);
+        vm.prank(auctioneer);
+        vault.burnViaAuction(alice, 1000e18, 900e18);
+        assertEq(alcx.balanceOf(alice) - aliceBefore, 450e18, "payout scaled to the balance, no revert");
+        assertEq(alcx.balanceOf(address(vault)), 50e18, "residual stays in the vault");
+    }
+
+    /// @dev INV-Q-11: withdraw is asset-denominated -- it pays exactly the requested
+    ///      assets, burns the shares that cover them at the loss ratio, and returns
+    ///      the shares burned. A request short of those shares must revert.
+    function test_WithdrawPaysRequestedAssetsAndReturnsSharesBurned() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+
+        deal(address(alcx), address(vault), 500e18); // watermark 1/2
+        vm.prank(alice);
+        vault.requestWithdraw(400e18); // escrow 400 shares
+        vm.warp(block.timestamp + 5);
+        vault.drip(); // views do not drip; persist the fill before quoting
+
+        assertEq(vault.maxWithdraw(alice), 200e18, "maxWithdraw quotes assets");
+        assertEq(vault.maxRedeem(alice), 400e18, "maxRedeem quotes shares");
+        assertEq(vault.previewWithdraw(200e18), 400e18, "shares needed for 200 assets");
+        assertEq(vault.previewWithdraw(201e18), 402e18, "previewWithdraw rounds up");
+
+        // 400 shares only cover 200 assets; a 1000-asset request cannot be filled
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.RequestNotFulfillable.selector);
+        vault.withdraw(1000e18, alice, alice);
+
+        uint256 aliceBefore = alcx.balanceOf(alice);
+        vm.prank(alice);
+        uint256 returned = vault.withdraw(200e18, alice, alice);
+        assertEq(returned, 400e18, "returns the shares burned");
+        assertEq(alcx.balanceOf(alice) - aliceBefore, 200e18, "pays exactly the requested assets");
+    }
 }
