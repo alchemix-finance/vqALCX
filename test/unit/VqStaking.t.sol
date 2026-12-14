@@ -615,6 +615,73 @@ contract VqStakingTest is Test {
         assertEq(staking.multiplierOf(alice), 20_000);
     }
 
+    /// @dev A penalized account used to reset its weight to 1x by unstaking and
+    ///      re-staking (same balance, same votes) and waiting out the warm-up: it
+    ///      never settled, so the matured batch earned the 1x placeholder. An
+    ///      unchanged oracle push now settles it at its real multiplier.
+    function test_ReWarmedPenalizedStakerDoesNotEarnAtOneX() public {
+        _depositVqALCX(alice, 1000e18);
+        _depositVqALCX(bob, 9000e18);
+
+        vm.prank(alice);
+        staking.stake(1000e18);
+        vm.prank(bob);
+        staking.stake(9000e18);
+        _season(alice);
+        _season(bob);
+
+        _setMultiplier(alice, 5_000);
+        assertEq(staking.totalWeight(), 9_500e18, "500 + 9000");
+
+        // one-tx churn: balance and voting power unchanged, fresh warm-up
+        vm.startPrank(alice);
+        staking.unstake(1000e18);
+        staking.stake(1000e18);
+        vm.stopPrank();
+        assertEq(staking.stakedBalanceOf(alice), 1000e18);
+        assertEq(staking.balanceOf(alice), 1000e18);
+
+        vm.warp(block.timestamp + 2 days);
+        staking.accrueRewards();
+        assertEq(staking.totalWeight(), 10_000e18, "matured batch joins at 1x until settled");
+
+        _setMultiplier(alice, 5_000); // routine oracle push, unchanged value
+        assertEq(staking.totalWeight(), 9_500e18, "push settles the batch to 0.5x");
+
+        rewardToken.transfer(address(staking), 1000e18);
+        vm.prank(alice);
+        staking.claimRewards();
+        vm.prank(bob);
+        staking.claimRewards();
+        assertApproxEqAbs(rewardToken.balanceOf(alice), 52.63e18, 0.01e18, "5.26%, not 10%");
+        assertApproxEqAbs(rewardToken.balanceOf(bob), 947.37e18, 0.01e18, "rest goes to the 1x staker");
+    }
+
+    /// @dev Settlement is permissionless and only credits: a third party can apply
+    ///      an account's multiplier to its matured warming without touching balance
+    ///      or voting power.
+    function test_AnyoneCanSettleMaturedAccount() public {
+        _depositVqALCX(alice, 1000e18);
+        vm.prank(alice);
+        staking.stake(1000e18);
+        _season(alice);
+        _setMultiplier(alice, 5_000);
+
+        vm.startPrank(alice);
+        staking.unstake(1000e18);
+        staking.stake(1000e18);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 2 days);
+        staking.accrueRewards();
+        assertEq(staking.totalWeight(), 1000e18, "warming joined at the 1x placeholder");
+
+        vm.prank(bob); // unrelated third party; alice never acts again
+        staking.settle(alice);
+        assertEq(staking.totalWeight(), 500e18, "settled to her real multiplier");
+        assertEq(staking.stakedBalanceOf(alice), 1000e18, "balance untouched");
+        assertEq(staking.balanceOf(alice), 1000e18, "voting power untouched");
+    }
+
     // ------------------------------------------------------------------
     // Oracle permission map (governance-managed enlist/remove)
     // ------------------------------------------------------------------

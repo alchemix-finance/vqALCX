@@ -172,8 +172,9 @@ contract VqStaking is VotesExtended, ReentrancyGuard {
                 _totalWeight += amount;
                 _totalWarming -= amount;
                 delete _maturing[last];
+                // checkpoint read only for a maturity day, which had maturing stake at this sweep
+                _rpsAtDayStart[last] = rewardPerShare + 1;
             }
-            _rpsAtDayStart[last] = rewardPerShare + 1;
         }
         _lastSweptDay = last;
     }
@@ -305,6 +306,12 @@ contract VqStaking is VotesExtended, ReentrancyGuard {
         return _lastRewardBalance;
     }
 
+    /// @notice Settles any account: credits what it has earned and applies its
+    ///         multiplier to matured warming. Permissionless; it can only credit.
+    function settle(address account) external nonReentrant {
+        _updateUserRewards(account);
+    }
+
     function claimRewards() external nonReentrant {
         _updateUserRewards(msg.sender);
         uint256 reward = accruedRewards[msg.sender];
@@ -352,14 +359,19 @@ contract VqStaking is VotesExtended, ReentrancyGuard {
     /// @notice Sets per-account reward multipliers, in bps of staked balance (10_000 = 1x).
     /// @dev Settles each account at its old weight first. Warming balances are unaffected
     ///      until they season; unset accounts (0) earn at 10_000. Entries already at the
-    ///      target bps are skipped (~2.5k gas each), so oracles should batch them.
+    ///      target bps are skipped (~2.5k gas each) unless matured warming is still
+    ///      earning the 1x placeholder, so oracles should batch them.
     function setMultipliers(address[] calldata accounts, uint16[] calldata bps) external nonReentrant {
         if (!isOracle[msg.sender]) revert NotOracle();
         if (accounts.length != bps.length) revert LengthMismatch();
         for (uint256 i = 0; i < accounts.length; ++i) {
             address account = accounts[i];
             if (bps[i] < MIN_MULTIPLIER_BPS || bps[i] > MAX_MULTIPLIER_BPS) revert MultiplierOutOfBounds();
-            if (_bps(account) == bps[i]) continue; // no state change; settlement is lazy
+            // Skip only when nothing needs settling: an unchanged multiplier is a no-op
+            // unless matured warming is still earning the 1x placeholder (re-warm evasion).
+            if (_bps(account) == bps[i] && (_warmingBalances[account] == 0 || _warmingDay[account] > _lastSweptDay)) {
+                continue;
+            }
             _updateUserRewards(account); // settle at the old weight before changing it
             uint256 staked = _stakedBalances[account];
             if (staked != 0) {
