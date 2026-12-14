@@ -1178,6 +1178,58 @@ contract VqStakingTest is Test {
         s.unstake(1000e18);
         assertEq(vault.balanceOf(bob), 1000e18);
     }
+
+    // ------------------------------------------------------------------
+    // Reward weight is independent of voting power (INV-R-3)
+    // ------------------------------------------------------------------
+
+    function test_MultiplierDoesNotAffectVotingPower() public {
+        _depositVqALCX(alice, 1000e18);
+        _depositVqALCX(bob, 1000e18);
+
+        vm.prank(alice);
+        staking.stake(1000e18);
+        vm.prank(bob);
+        staking.stake(1000e18);
+        _season(alice);
+        _season(bob);
+
+        uint256 snapshot = block.timestamp;
+        _setMultiplier(alice, 20_000);
+
+        assertEq(staking.totalWeight(), 3000e18, "multiplier changes reward weight");
+        assertEq(staking.balanceOf(alice), 1000e18, "balanceOf is voting units");
+        assertEq(staking.getVotes(alice), 1000e18, "voting power unchanged");
+
+        vm.warp(block.timestamp + 1);
+        assertEq(staking.getPastBalanceOf(alice, snapshot), 1000e18);
+        assertEq(staking.getPastVotes(alice, snapshot), 1000e18);
+    }
+
+    function test_StakeZeroReverts() public {
+        vm.prank(alice);
+        vm.expectRevert(VqStaking.ZeroAmount.selector);
+        staking.stake(0);
+    }
+
+    function test_UnstakeZeroReverts() public {
+        vm.prank(alice);
+        vm.expectRevert(VqStaking.ZeroAmount.selector);
+        staking.unstake(0);
+    }
+
+    function test_ZeroRewardClaimIsNoOp() public {
+        _depositVqALCX(alice, 1000e18);
+        vm.prank(alice);
+        staking.stake(1000e18);
+
+        vm.prank(alice);
+        staking.claimRewards(); // warm-up, no donations: nothing accrued
+
+        assertEq(staking.accruedRewards(alice), 0);
+        assertEq(staking.earned(alice), 0);
+        assertEq(staking.stakedBalanceOf(alice), 1000e18);
+    }
 }
 
 // balanceOf can shrink with no transfer (negative rebase, stETH-style).

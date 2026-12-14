@@ -4,6 +4,7 @@ pragma solidity 0.8.36;
 import {Test} from "@forge-std/Test.sol";
 import {VqALCX} from "../../src/VqALCX.sol";
 import {MockALCX} from "../mocks/Mocks.sol";
+import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 
 contract VqALCXTest is Test {
     VqALCX public vault;
@@ -927,6 +928,33 @@ contract VqALCXTest is Test {
         assertEq(alcx.balanceOf(address(vault)), 50e18, "residual stays in the vault");
     }
 
+    /// @dev Revenue is junior: after an underwater auction burn the nominal revenue
+    ///      (100) exceeds the real surplus (50), so the surplus check caps the harvest.
+    function test_HarvestCappedByRealSurplusAfterUnderwaterBurn() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+
+        deal(address(alcx), address(vault), 500e18);
+        vm.prank(alice);
+        vault.transfer(auctioneer, 1000e18);
+        vm.warp(block.timestamp + 10);
+        vm.prank(auctioneer);
+        vault.burnViaAuction(alice, 1000e18, 900e18);
+
+        // balance 50, claims 0: exactly 50 is harvestable, the rest is not real surplus
+        vm.prank(governance);
+        vm.expectRevert(VqALCX.ExceedsProtocolRevenue.selector);
+        vault.harvestRevenue(51e18);
+
+        vm.prank(governance);
+        vault.harvestRevenue(50e18);
+        assertEq(alcx.balanceOf(address(vault)), 0);
+        assertEq(alcx.balanceOf(governance), 50e18);
+    }
+
     /// @dev INV-Q-11: withdraw is asset-denominated -- it pays exactly the requested
     ///      assets, burns the shares that cover them at the loss ratio, and returns
     ///      the shares burned. A request short of those shares must revert.
@@ -958,5 +986,406 @@ contract VqALCXTest is Test {
         uint256 returned = vault.withdraw(200e18, alice, alice);
         assertEq(returned, 400e18, "returns the shares burned");
         assertEq(alcx.balanceOf(alice) - aliceBefore, 200e18, "pays exactly the requested assets");
+    }
+
+    // ------------------------------------------------------------------
+    // ERC-4626 receiver/owner separation and allowances
+    // ------------------------------------------------------------------
+
+    function test_DepositMintsToReceiverNotCaller() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+
+        vm.prank(alice);
+        vault.deposit(1000e18, bob);
+
+        assertEq(vault.balanceOf(bob), 1000e18);
+        assertEq(vault.balanceOf(alice), 0);
+    }
+
+    function test_DepositByIdIsCallerOnly() public {
+        vm.prank(alice);
+        vault.requestDeposit(500e18);
+        vm.warp(block.timestamp + 11);
+
+        vm.prank(bob);
+        vm.expectRevert(VqALCX.NotRequestOwner.selector);
+        vault.depositById(0, 500e18, bob);
+
+        vm.prank(alice);
+        vault.depositById(0, 500e18, bob);
+        assertEq(vault.balanceOf(bob), 500e18);
+    }
+
+    function test_ThirdPartyWithdrawSpendsAllowanceAndPaysReceiver() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+        vm.prank(alice);
+        vault.requestWithdraw(1000e18);
+        vm.warp(block.timestamp + 11);
+
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, bob, 0, 200e18));
+        vault.withdraw(200e18, bob, alice);
+
+        vm.prank(alice);
+        vault.approve(bob, 400e18);
+
+        uint256 bobAlcxBefore = alcx.balanceOf(bob);
+        vm.prank(bob);
+        uint256 burned = vault.withdraw(200e18, bob, alice);
+
+        assertEq(burned, 200e18, "burns the owner's escrowed shares");
+        assertEq(alcx.balanceOf(bob) - bobAlcxBefore, 200e18, "pays the receiver");
+        assertEq(vault.allowance(alice, bob), 200e18, "allowance spent");
+        assertEq(vault.totalSupply(), 800e18);
+
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, bob, 200e18, 300e18));
+        vault.withdraw(300e18, bob, alice);
+    }
+
+    function test_ThirdPartyRedeemSpendsAllowance() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+        vm.prank(alice);
+        vault.requestWithdraw(1000e18);
+        vm.warp(block.timestamp + 11);
+
+        vm.prank(alice);
+        vault.approve(bob, 400e18);
+
+        uint256 bobAlcxBefore = alcx.balanceOf(bob);
+        vm.prank(bob);
+        uint256 assets = vault.redeem(400e18, bob, alice);
+
+        assertEq(assets, 400e18);
+        assertEq(alcx.balanceOf(bob) - bobAlcxBefore, 400e18);
+        assertEq(vault.allowance(alice, bob), 0, "allowance fully spent");
+        assertEq(vault.totalSupply(), 600e18);
+    }
+
+    function test_WithdrawByIdChecksOwnerAndAllowance() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+        vm.prank(alice);
+        vault.requestWithdraw(500e18);
+        vm.warp(block.timestamp + 11);
+
+        // owner argument must match the request owner, not the caller
+        vm.prank(bob);
+        vm.expectRevert(VqALCX.NotRequestOwner.selector);
+        vault.withdrawById(0, 100e18, bob, bob);
+
+        vm.prank(alice);
+        vault.approve(bob, 100e18);
+
+        uint256 bobAlcxBefore = alcx.balanceOf(bob);
+        vm.prank(bob);
+        uint256 burned = vault.withdrawById(0, 100e18, bob, alice);
+
+        assertEq(burned, 100e18);
+        assertEq(alcx.balanceOf(bob) - bobAlcxBefore, 100e18);
+        assertEq(vault.allowance(alice, bob), 0);
+
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, bob, 0, 100e18));
+        vault.withdrawById(0, 100e18, bob, alice);
+    }
+
+    // ------------------------------------------------------------------
+    // max* quotes the largest single request, not the aggregate
+    // ------------------------------------------------------------------
+
+    function test_MaxDepositQuotesLargestSingleRequest() public {
+        vm.startPrank(alice);
+        vault.requestDeposit(300e18);
+        vault.requestDeposit(700e18);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 11);
+        vault.drip(); // views never drip
+
+        vm.prank(alice);
+        assertEq(vault.maxDeposit(alice), 700e18);
+        vm.prank(alice);
+        assertEq(vault.maxMint(alice), 700e18);
+
+        // the aggregate 1,000 is not executable in one call
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.RequestNotFulfillable.selector);
+        vault.deposit(1000e18, alice);
+
+        vm.prank(alice);
+        vault.deposit(700e18, alice);
+        vm.prank(alice);
+        assertEq(vault.maxDeposit(alice), 300e18);
+
+        vm.prank(alice);
+        vault.deposit(300e18, alice);
+        assertEq(vault.balanceOf(alice), 1000e18);
+    }
+
+    function test_MaxWithdrawQuotesLargestSingleRequest() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+
+        vm.startPrank(alice);
+        vault.requestWithdraw(300e18);
+        vault.requestWithdraw(700e18);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 11);
+        vault.drip(); // views never drip
+
+        vm.prank(alice);
+        assertEq(vault.maxRedeem(alice), 700e18);
+        vm.prank(alice);
+        assertEq(vault.maxWithdraw(alice), 700e18);
+
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.RequestNotFulfillable.selector);
+        vault.withdraw(1000e18, alice, alice);
+
+        vm.prank(alice);
+        vault.withdraw(700e18, alice, alice);
+        vm.prank(alice);
+        assertEq(vault.maxRedeem(alice), 300e18);
+    }
+
+    // ------------------------------------------------------------------
+    // preview* conversions (INV-Q-6, INV-WM-2)
+    // ------------------------------------------------------------------
+
+    function test_PreviewConversionsAtParAndUnderwater() public {
+        assertEq(vault.previewDeposit(123e18), 123e18);
+        assertEq(vault.previewMint(123e18), 123e18);
+        assertEq(vault.previewRedeem(123e18), 123e18);
+
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+
+        deal(address(alcx), address(vault), 500e18); // watermark 1/2
+
+        assertEq(vault.previewRedeem(1000e18), 500e18);
+        assertLe(vault.previewRedeem(400e18), 400e18, "INV-WM-2: redemption never above par");
+        assertEq(vault.previewWithdraw(200e18), 400e18);
+        assertEq(vault.previewDeposit(200e18), 200e18, "entry stays 1:1 underwater");
+        assertEq(vault.previewMint(200e18), 200e18);
+    }
+
+    function test_PreviewWithdrawRoundsUpSharesBurned() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+
+        deal(address(alcx), address(vault), 333e18); // watermark 0.333
+        uint256 w = vault.watermark();
+        assertEq(w, 333000000000000000);
+        assertEq(vault.previewWithdraw(1), 4, "ceil(1e18 / w) = 4");
+
+        vm.prank(alice);
+        vault.requestWithdraw(4);
+        vm.warp(block.timestamp + 1);
+        vault.drip(); // views never drip
+
+        assertEq(vault.maxWithdraw(alice), 1);
+
+        uint256 alcxBefore = alcx.balanceOf(alice);
+        vm.prank(alice);
+        uint256 burned = vault.withdraw(1, alice, alice);
+        assertEq(burned, 4, "burns the rounded-up share amount");
+        assertEq(alcx.balanceOf(alice) - alcxBefore, 1);
+        assertGe(vault.watermark() + 2, w, "INV-WM-6: exit preserves the ratio");
+    }
+
+    function test_PreviewWithdrawAtZeroWatermark() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+
+        deal(address(alcx), address(vault), 0);
+
+        assertEq(vault.watermark(), 0);
+        assertEq(vault.previewWithdraw(0), 0);
+        assertEq(vault.previewWithdraw(1), type(uint256).max);
+        assertEq(vault.previewRedeem(1000e18), 0);
+        assertEq(vault.convertToAssets(1000e18), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Authorization negatives
+    // ------------------------------------------------------------------
+
+    function test_AcceptGovernanceOnlyByPending() public {
+        address newGov = address(0x3333);
+
+        vm.prank(governance);
+        vault.proposeGovernance(newGov);
+
+        vm.prank(bob);
+        vm.expectRevert(VqALCX.NotGovernance.selector);
+        vault.acceptGovernance();
+        assertEq(vault.governanceAddress(), governance, "failed accept changes nothing");
+
+        vm.prank(newGov);
+        vault.acceptGovernance();
+        assertEq(vault.governanceAddress(), newGov);
+    }
+
+    function test_OnlyGovernanceCanSetWithdrawParamsAndPenalty() public {
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.NotGovernance.selector);
+        vault.setWithdrawBucketParams(RATE, CAPACITY);
+
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.NotGovernance.selector);
+        vault.setCancellationPenaltyBps(200);
+    }
+
+    function test_OnlyGovernanceCanProposeRoles() public {
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.NotGovernance.selector);
+        vault.proposeGovernance(alice);
+
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.NotGovernance.selector);
+        vault.proposeAuctioneer(alice);
+    }
+
+    function test_OnlyGovernanceCanPause() public {
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.NotGovernance.selector);
+        vault.pause();
+
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.NotGovernance.selector);
+        vault.unpause();
+    }
+
+    function test_BurnViaAuctionOnlyAuctioneer() public {
+        vm.warp(block.timestamp + 10);
+
+        vm.prank(alice);
+        vm.expectRevert(VqALCX.NotAuctioneer.selector);
+        vault.burnViaAuction(alice, 1, 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Auction-hook pause semantics
+    // ------------------------------------------------------------------
+
+    function test_MintViaAuctionBlockedWhilePaused() public {
+        vm.warp(block.timestamp + 10);
+        vm.prank(governance);
+        vault.pause();
+
+        vm.prank(auctioneer);
+        vm.expectRevert(VqALCX.EnforcedPause.selector);
+        vault.mintViaAuction(alice, 500e18);
+    }
+
+    function test_BurnViaAuctionAllowedWhilePaused() public {
+        vm.prank(alice);
+        vault.requestDeposit(1000e18);
+        vm.warp(block.timestamp + 11);
+        vm.prank(alice);
+        vault.deposit(1000e18, alice);
+        vm.warp(block.timestamp + 10); // bank withdraw auction credit
+
+        vm.prank(alice);
+        vault.transfer(auctioneer, 500e18);
+
+        vm.prank(governance);
+        vault.pause();
+
+        uint256 aliceBefore = alcx.balanceOf(alice);
+        vm.prank(auctioneer);
+        vault.burnViaAuction(alice, 500e18, 500e18);
+
+        assertEq(alcx.balanceOf(alice) - aliceBefore, 500e18, "exit stays open while paused");
+        assertEq(vault.totalSupply(), 500e18);
+        assertTrue(vault.paused());
+    }
+
+    // ------------------------------------------------------------------
+    // INV-Q-8: pending amounts equal the open requests
+    // ------------------------------------------------------------------
+
+    function test_QueuePendingEqualsOpenRequests() public {
+        vm.prank(alice);
+        vault.requestDeposit(400e18);
+        vm.prank(bob);
+        vault.requestDeposit(600e18);
+
+        assertEq(vault.depositQueueDepth(), 1000e18);
+        assertEq(_openDepositRequests(), vault.depositQueueDepth());
+
+        vm.warp(block.timestamp + 5); // 500 budget: alice filled, bob half filled
+        vault.drip();
+
+        assertEq(vault.depositQueueDepth(), 500e18);
+        assertEq(_openDepositRequests(), vault.depositQueueDepth());
+
+        vm.prank(bob);
+        vault.cancelDepositRequest(1);
+
+        assertEq(vault.depositQueueDepth(), 0);
+        assertEq(_openDepositRequests(), 0);
+
+        // withdraw queue follows the same accounting
+        vm.prank(alice);
+        vault.deposit(400e18, alice);
+        vm.prank(alice);
+        vault.requestWithdraw(400e18);
+
+        assertEq(vault.withdrawQueueDepth(), 400e18);
+        assertEq(_openWithdrawRequests(), vault.withdrawQueueDepth());
+
+        vm.warp(block.timestamp + 2); // 200 budget
+        vault.drip();
+
+        assertEq(vault.withdrawQueueDepth(), 200e18);
+        assertEq(_openWithdrawRequests(), vault.withdrawQueueDepth());
+
+        vm.prank(alice);
+        vault.cancelWithdrawRequest(0);
+
+        assertEq(vault.withdrawQueueDepth(), 0);
+        assertEq(_openWithdrawRequests(), 0);
+    }
+
+    function _openDepositRequests() internal view returns (uint256 sum) {
+        (,,, uint256 tail,,,,) = vault.depositBucket();
+        for (uint256 id = 0; id < tail; id++) {
+            VqALCX.Request memory req = vault.getDepositRequest(id);
+            if (!req.cancelled) sum += req.amount - req.filled;
+        }
+    }
+
+    function _openWithdrawRequests() internal view returns (uint256 sum) {
+        (,,, uint256 tail,,,,) = vault.withdrawBucket();
+        for (uint256 id = 0; id < tail; id++) {
+            VqALCX.Request memory req = vault.getWithdrawRequest(id);
+            if (!req.cancelled) sum += req.amount - req.filled;
+        }
     }
 }

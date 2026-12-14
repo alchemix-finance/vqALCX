@@ -14,6 +14,10 @@ contract VqALCXHandler is Test {
     address[] public actors;
     address public currentActor;
 
+    // watermark around the last successful exit, for INV-WM-6 in the loss-domain suite
+    uint256 public lastExitWatermarkBefore;
+    uint256 public lastExitWatermarkAfter;
+
     uint256 public constant RATE = 100e18;
     uint256 public constant CAPACITY = 10_000e18;
     uint256 public constant INITIAL_MINT = 1_000_000e18;
@@ -50,8 +54,9 @@ contract VqALCXHandler is Test {
     }
 
     function requestWithdraw(uint256 actorSeed, uint256 amount) public useActor(actorSeed) {
-        amount = bound(amount, 1e18, vault.balanceOf(currentActor));
-        if (amount == 0) return;
+        uint256 balance = vault.balanceOf(currentActor);
+        if (balance < 1e18) return; // bound() reverts when min > max
+        amount = bound(amount, 1e18, balance);
         if (vault.withdrawQueueDepth() + amount > CAPACITY) return;
 
         vm.startPrank(currentActor);
@@ -69,26 +74,47 @@ contract VqALCXHandler is Test {
     }
 
     function withdraw(uint256 actorSeed, uint256 amount) public useActor(actorSeed) {
-        amount = bound(amount, 1e18, vault.balanceOf(currentActor));
-        if (amount == 0) return;
+        uint256 balance = vault.balanceOf(currentActor);
+        if (balance < 1e18) return; // bound() reverts when min > max
+        amount = bound(amount, 1e18, balance);
 
+        uint256 watermarkBefore = vault.watermark();
         vm.startPrank(currentActor);
-        try vault.withdraw(amount, currentActor, currentActor) {} catch {}
+        try vault.withdraw(amount, currentActor, currentActor) {
+            lastExitWatermarkBefore = watermarkBefore;
+            lastExitWatermarkAfter = vault.watermark();
+        } catch {}
         vm.stopPrank();
     }
 
     function cancelDepositRequest(uint256 actorSeed, uint256 requestId) public useActor(actorSeed) {
         requestId = bound(requestId, 0, 100);
+        uint256 watermarkBefore = vault.watermark();
         vm.startPrank(currentActor);
-        try vault.cancelDepositRequest(requestId) {} catch {}
+        try vault.cancelDepositRequest(requestId) {
+            lastExitWatermarkBefore = watermarkBefore;
+            lastExitWatermarkAfter = vault.watermark();
+        } catch {}
         vm.stopPrank();
     }
 
     function cancelWithdrawRequest(uint256 actorSeed, uint256 requestId) public useActor(actorSeed) {
         requestId = bound(requestId, 0, 100);
+        uint256 watermarkBefore = vault.watermark();
         vm.startPrank(currentActor);
-        try vault.cancelWithdrawRequest(requestId) {} catch {}
+        try vault.cancelWithdrawRequest(requestId) {
+            lastExitWatermarkBefore = watermarkBefore;
+            lastExitWatermarkAfter = vault.watermark();
+        } catch {}
         vm.stopPrank();
+    }
+
+    // external loss: the state the watermark exists for, excluded from the solvent-only suite
+    function loseAssets(uint256 bps) public {
+        uint256 balance = alcx.balanceOf(address(vault));
+        if (balance == 0) return;
+        uint256 cut = (balance * bound(bps, 1, 5_000)) / 10_000;
+        deal(address(alcx), address(vault), balance - cut);
     }
 
     function advanceTime(uint256 timeSeed) public {

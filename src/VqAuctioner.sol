@@ -147,6 +147,13 @@ contract VqAuctioner is ReentrancyGuard {
             revert BidTooLow();
         }
 
+        // Size the bid to capacity that is certain to be there at settlement: the banked
+        // auction credit only grows until then, so this keeps fill == amount. A larger bid
+        // would win the total-premium ranking and settle at a near-1:1 per-share price on
+        // a partial fill, leaving the DAO's premium behind.
+        vault.drip();
+        if (amount > vault.depositAuctionCapacity()) revert InsufficientCapacity();
+
         if (round.highestBidder != address(0)) {
             uint256 refundAmount = round.highestBidPrice;
             alcx.safeTransfer(round.highestBidder, refundAmount);
@@ -177,6 +184,10 @@ contract VqAuctioner is ReentrancyGuard {
         if (round.highestBidder != address(0) && amount - minPrice <= round.highestBidAmount - round.highestBidPrice) {
             revert BidTooLow();
         }
+
+        // Same cap as the deposit side: burn only what is banked, so fill == amount.
+        vault.drip();
+        if (amount > vault.withdrawAuctionCapacity()) revert InsufficientCapacity();
 
         if (round.highestBidder != address(0)) {
             uint256 refundAmount = round.highestBidAmount;
@@ -211,35 +222,30 @@ contract VqAuctioner is ReentrancyGuard {
         uint256 clearingPrice = round.highestBidPrice;
 
         vault.drip();
-        uint256 fill = bidAmount;
         uint256 available = vault.depositAuctionCapacity();
-        if (fill > available) fill = available;
 
-        if (fill > 0 && (vault.paused() || vault.authorizedAuctioneer() != address(this))) {
+        // Bids are capped at the banked credit, which only grows until this settlement, so
+        // the winner fills in full. A shortfall is reachable only after a mid-round rate
+        // cut (the credit is rebased down): refund the full escrow instead of pricing a
+        // partial fill the bidder never offered.
+        if (vault.paused() || vault.authorizedAuctioneer() != address(this) || available < bidAmount) {
             alcx.safeTransfer(winner, clearingPrice);
             emit DepositRoundSettled(roundId, winner, 0, clearingPrice);
             _startDepositRound();
             return;
         }
 
-        uint256 charged = (clearingPrice * fill) / bidAmount;
-        uint256 premium = charged > fill ? charged - fill : 0;
-        uint256 refund = clearingPrice - charged;
+        uint256 premium = clearingPrice - bidAmount;
 
-        if (fill > 0) {
-            alcx.safeTransfer(address(vault), fill);
-            vault.mintViaAuction(winner, fill);
-        }
+        alcx.safeTransfer(address(vault), bidAmount);
+        vault.mintViaAuction(winner, bidAmount);
         if (premium > 0) {
             alcx.safeTransfer(daoTreasury, premium);
         }
-        if (refund > 0) {
-            alcx.safeTransfer(winner, refund);
-        }
 
-        round.totalFilled = fill;
+        round.totalFilled = bidAmount;
 
-        emit DepositRoundSettled(roundId, winner, fill, clearingPrice);
+        emit DepositRoundSettled(roundId, winner, bidAmount, clearingPrice);
 
         _startDepositRound();
     }
@@ -261,18 +267,16 @@ contract VqAuctioner is ReentrancyGuard {
         uint256 clearingPrice = round.highestBidPrice;
 
         vault.drip();
-        uint256 fill = bidAmount;
         uint256 available = vault.withdrawAuctionCapacity();
-        if (fill > available) fill = available;
 
-        uint256 payout = (clearingPrice * fill) / bidAmount;
-        uint256 refundAmount = bidAmount - fill;
-
-        // INV-A-4: the vault scales payout by watermark(); if that undercuts the bidder's
-        // floor, refund the full escrow instead of forcing a below-floor fill. Also covers
-        // auctioneer rotation, which gates burning in the vault.
-        if (fill > 0 && (vault.authorizedAuctioneer() != address(this) || (payout * vault.watermark()) / 1e18 < payout))
-        {
+        // INV-A-4: full escrow refund instead of any partial or below-floor fill. Covers a
+        // mid-round rate cut, auctioneer rotation, and watermark() scaling the payout below
+        // the bidder's floor. Bids are capped at the banked credit, so a normal round fills
+        // in full.
+        if (
+            vault.authorizedAuctioneer() != address(this) || available < bidAmount
+                || (clearingPrice * vault.watermark()) / 1e18 < clearingPrice
+        ) {
             vqALCX.safeTransfer(winner, bidAmount);
             round.totalFilled = 0;
             emit WithdrawRoundSettled(roundId, winner, 0, clearingPrice);
@@ -280,16 +284,11 @@ contract VqAuctioner is ReentrancyGuard {
             return;
         }
 
-        if (fill > 0) {
-            vault.burnViaAuction(winner, fill, payout);
-        }
-        if (refundAmount > 0) {
-            vqALCX.safeTransfer(winner, refundAmount);
-        }
+        vault.burnViaAuction(winner, bidAmount, clearingPrice);
 
-        round.totalFilled = fill;
+        round.totalFilled = bidAmount;
 
-        emit WithdrawRoundSettled(roundId, winner, fill, clearingPrice);
+        emit WithdrawRoundSettled(roundId, winner, bidAmount, clearingPrice);
 
         _startWithdrawRound();
     }
